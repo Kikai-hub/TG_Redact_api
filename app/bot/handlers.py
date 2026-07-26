@@ -92,6 +92,21 @@ def _media_edit_prompt_text(post: models.Post) -> str:
     return "\n".join(lines)
 
 
+def _persist_resolved_media(db, post: models.Post, resolved: list[dict | None]) -> None:
+    """Swaps in the permanent file_id captured for whichever media items just
+    sent successfully (see telegram_sender._resolved_item), so a later
+    scheduled publish reuses Telegram's own copy instead of re-fetching a
+    scraped source URL — Telegram CDN links from t.me/s/<channel> carry a
+    time-limited token and can expire well before a post's scheduled time.
+    Items that failed to send (resolved[i] is None) are left untouched so the
+    next attempt can still retry the original URL."""
+    media = post.raw_media or []
+    updated = [new if new is not None else old for old, new in zip(media, resolved)]
+    if updated != media:
+        post.raw_media = updated
+        db.commit()
+
+
 async def _open_post_card(message: Message, db, post: models.Post, keyboard: InlineKeyboardMarkup | None) -> None:
     """Sends the post's full text + media as a fresh message — reused by the
     "🆕 Новые"/"🕒 Отложка" list callbacks and by the edit flow. keyboard=None
@@ -100,9 +115,10 @@ async def _open_post_card(message: Message, db, post: models.Post, keyboard: Inl
     ai_data = post.ai_processed_text or {}
     if token:
         emoji_pack_name = settings_store.get_setting(db, "emoji_pack_name")
-        _message_ids, dropped = await send_moderation_message(
+        _message_ids, dropped, resolved = await send_moderation_message(
             token, message.chat.id, ai_data, keyboard, post.raw_media, emoji_pack_name=emoji_pack_name,
         )
+        _persist_resolved_media(db, post, resolved)
         if dropped:
             log(
                 db, "warning",

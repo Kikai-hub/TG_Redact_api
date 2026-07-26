@@ -49,6 +49,23 @@ def _dropped(item: dict, exc: Exception) -> dict:
     return {"url": item["url"], "type": item["type"], "error": str(exc)}
 
 
+def _resolved_item(item: dict, message) -> dict:
+    """Telegram-hosted file_ids don't expire the way a scraped source URL can
+    (Telegram's own CDN links for t.me/s/<channel> media carry a time-limited
+    token) — capturing the file_id the moment an item is first sent lets a
+    later send of the same post (e.g. a scheduled publish that fires hours or
+    days after moderation) reuse Telegram's own copy instead of re-fetching a
+    link that may have gone stale by then."""
+    file_id = None
+    if item["type"] == "video" and message.video:
+        file_id = message.video.file_id
+    elif item["type"] != "video" and message.photo:
+        file_id = message.photo[-1].file_id
+    if file_id is None:
+        return item
+    return {"url": file_id, "type": item["type"]}
+
+
 async def _download_media(url: str) -> BufferedInputFile | None:
     """Fetches a media URL ourselves and hands Telegram the raw bytes instead
     of asking its Bot API to fetch the URL server-side. Telegram's own
@@ -123,16 +140,20 @@ async def _redownload_for_album(items: list[dict]) -> tuple[list[dict], list[dic
 
 async def _send_album_with_fallback(
     bot: Bot, chat_id: int, text: str, items: list[dict]
-) -> tuple[list[int], list[dict]]:
+) -> tuple[list[int], list[dict], list[dict | None]]:
     """sendMediaGroup fails as a whole if even one item is bad — Telegram gives no
     per-item indication of which — so on failure this re-downloads every item's
     bytes ourselves and retries the album with those instead of Telegram fetching
     the URLs itself, dropping only whichever items truly can't be fetched at all.
     Only if that retry still leaves fewer than two items (or itself fails) does
-    this give up on grouping and fall back to sending items one-by-one."""
+    this give up on grouping and fall back to sending items one-by-one.
+
+    The third return value is the resolved-file_id list aligned to `items`
+    (see _resolved_item) — None for whichever items didn't send."""
     try:
         album_messages = await bot.send_media_group(chat_id, _build_media_group(items, text))
-        return [m.message_id for m in album_messages], []
+        resolved = [_resolved_item(item, msg) for item, msg in zip(items, album_messages)]
+        return [m.message_id for m in album_messages], [], resolved
     except TelegramBadRequest:
         pass
 
@@ -140,56 +161,65 @@ async def _send_album_with_fallback(
     if len(downloaded) >= 2:
         try:
             album_messages = await bot.send_media_group(chat_id, _build_media_group(downloaded, text))
-            return [m.message_id for m in album_messages], dropped
+            resolved_by_url = {
+                d["url"]: _resolved_item(d, msg) for d, msg in zip(downloaded, album_messages)
+            }
+            resolved = [resolved_by_url.get(item["url"]) for item in items]
+            return [m.message_id for m in album_messages], dropped, resolved
         except TelegramBadRequest:
             pass
 
     message_ids: list[int] = []
     dropped = []
+    resolved_by_url = {}
     for item in items:
         send = bot.send_video if item["type"] == "video" else bot.send_photo
         caption = text if not message_ids else None
         message, error = await _send_one(send, chat_id, item, caption)
         if message is not None:
             message_ids.append(message.message_id)
+            resolved_by_url[item["url"]] = _resolved_item(item, message)
         else:
             dropped.append(_dropped(item, error))
+    resolved = [resolved_by_url.get(item["url"]) for item in items]
 
     if not message_ids:
         message = await bot.send_message(chat_id, text, parse_mode="HTML")
         message_ids.append(message.message_id)
 
-    return message_ids, dropped
+    return message_ids, dropped, resolved
 
 
 async def _send_post(
     bot: Bot, chat_id: int, text: str, items: list[dict], reply_markup: InlineKeyboardMarkup | None
-) -> tuple[list[int], list[dict]]:
+) -> tuple[list[int], list[dict], list[dict | None]]:
     """Sends text + media as single photo/video/album depending on item count —
     same shape as before, but a media item Telegram's Bot API rejects when
     fetching the URL itself (e.g. "wrong type of the web page content") gets
     one more try via _send_one's download-and-reupload fallback before being
     dropped, so the post keeps its media in the common case instead of losing
-    it. Returns (message_ids, dropped) — dropped is empty unless an item
-    failed both attempts."""
+    it. Returns (message_ids, dropped, resolved) — dropped is empty unless an
+    item failed both attempts; resolved is aligned to `items` and holds the
+    permanent file_id captured for whichever items sent successfully (see
+    _resolved_item), None for the rest."""
     if not items:
         message = await bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
-        return [message.message_id], []
+        return [message.message_id], [], []
 
     if len(items) == 1:
         item = items[0]
         send = bot.send_video if item["type"] == "video" else bot.send_photo
         message, error = await _send_one(send, chat_id, item, text, reply_markup)
         if message is not None:
-            return [message.message_id], []
+            return [message.message_id], [], [_resolved_item(item, message)]
         fallback = await bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
-        return [fallback.message_id], [_dropped(item, error)]
+        return [fallback.message_id], [_dropped(item, error)], [None]
 
-    message_ids, dropped = await _send_album_with_fallback(bot, chat_id, text, items)
+    message_ids, dropped, resolved = await _send_album_with_fallback(bot, chat_id, text, items)
     if reply_markup is not None:
         keyboard_message = await bot.send_message(chat_id, "Действия по посту выше:", reply_markup=reply_markup)
         message_ids.append(keyboard_message.message_id)
-    return message_ids, dropped
+    return message_ids, dropped, resolved
 
 
 async def _pick_custom_emoji_id(bot: Bot, pack_name: str, emoji: str) -> str | None:
@@ -232,12 +262,16 @@ async def send_moderation_message(
     reply_markup: InlineKeyboardMarkup | None = None,
     media: list | None = None,
     emoji_pack_name: str | None = None,
-) -> tuple[list[int], list[dict]]:
+) -> tuple[list[int], list[dict], list[dict | None]]:
     """Sends the post to a moderator: single photo/video with caption+buttons
     if there's one media item, the full album followed by a separate message
     carrying the moderation buttons if there are several (Telegram's API does
     not allow reply_markup on a media group), or just text if there's none.
-    Returns (message_ids, dropped) — see _send_post for what "dropped" means.
+    Returns (message_ids, dropped, resolved) — see _send_post for what
+    "dropped" and "resolved" mean. Callers should persist `resolved` back onto
+    the post's stored media (replacing items it has a value for) so a later
+    send of the same post reuses Telegram's permanent file_id instead of
+    re-fetching a source URL that may have expired by then.
 
     reply_markup may be None for a read-only preview (e.g. a scheduled post
     opened from the "Отложка" list, where the moderation buttons don't apply
@@ -277,7 +311,7 @@ async def publish_to_channel(
     try:
         mood_html = await _resolve_mood_emoji_html(bot, emoji_pack_name, ai_data.get("mood_emoji"))
         text = format_post_text(ai_data, mood_html)
-        _message_ids, dropped = await _send_post(bot, chat_id, text, items, reply_markup=None)
+        _message_ids, dropped, _resolved = await _send_post(bot, chat_id, text, items, reply_markup=None)
         return dropped
     finally:
         await bot.session.close()
