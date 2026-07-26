@@ -136,11 +136,15 @@ def reject_all_confirm_keyboard() -> InlineKeyboardMarkup:
 # unlike the inline keyboards above) — the bot's take on "tabs".
 NEW_POSTS_BUTTON = "🆕 Новые"
 SCHEDULED_BUTTON = "🕒 Отложка"
+ALL_POSTS_BUTTON = "📋 Все посты"
 
 
 def main_menu_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text=NEW_POSTS_BUTTON), KeyboardButton(text=SCHEDULED_BUTTON)]],
+        keyboard=[
+            [KeyboardButton(text=NEW_POSTS_BUTTON), KeyboardButton(text=SCHEDULED_BUTTON)],
+            [KeyboardButton(text=ALL_POSTS_BUTTON)],
+        ],
         resize_keyboard=True,
     )
 
@@ -154,3 +158,32 @@ def post_list_keyboard(items: list[tuple[int, str]], callback_prefix: str) -> In
             for post_id, label in items
         ]
     )
+
+
+# callback_data format: "all:open:<post_id>" (item rows, handled by the same
+# handler as "new:open:<post_id>") and "all:page:<page>" (pagination nav).
+ALL_POSTS_CALLBACK_PREFIX = "all"
+
+
+def all_posts_keyboard(items: list[tuple[int, str]], page: int, total_pages: int) -> InlineKeyboardMarkup:
+    """Full paginated "Все посты" list: one button per post, a prev/next nav
+    row (only the buttons that make sense for the current page), and a
+    trailing "reject all" row reusing the existing modall:ask confirmation
+    flow (see reject_all_confirm_keyboard / handle_reject_all_callback)."""
+    rows = [
+        [InlineKeyboardButton(text=label, callback_data=f"{ALL_POSTS_CALLBACK_PREFIX}:open:{post_id}")]
+        for post_id, label in items
+    ]
+    nav_row = []
+    if page > 0:
+        nav_row.append(
+            InlineKeyboardButton(text="◀️ Пред", callback_data=f"{ALL_POSTS_CALLBACK_PREFIX}:page:{page - 1}")
+        )
+    if page < total_pages - 1:
+        nav_row.append(
+            InlineKeyboardButton(text="▶️ След", callback_data=f"{ALL_POSTS_CALLBACK_PREFIX}:page:{page + 1}")
+        )
+    if nav_row:
+        rows.append(nav_row)
+    rows.append([InlineKeyboardButton(text="❌ Отклонить все", callback_data=f"{REJECT_ALL_CALLBACK_PREFIX}:ask")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)

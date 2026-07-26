@@ -1,3 +1,4 @@
+import math
 from datetime import datetime, timedelta, timezone
 
 from aiogram import F, Router
@@ -8,8 +9,10 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from app import models
 from app.bot.keyboards import (
+    ALL_POSTS_BUTTON,
     NEW_POSTS_BUTTON,
     SCHEDULED_BUTTON,
+    all_posts_keyboard,
     edit_choice_keyboard,
     main_menu_keyboard,
     media_edit_keyboard,
@@ -38,6 +41,9 @@ SCHEDULE_TIME_FORMAT_HINT = "ДД.ММ.ГГГГ ЧЧ:ММ"
 MODERATOR_TZ = timezone(timedelta(hours=3), name="MSK")
 
 NEW_POSTS_LIST_LIMIT = 10
+# "Все посты" shows every post on moderation (not just the last 10, unlike
+# "🆕 Новые"), paginated this many per page.
+ALL_POSTS_PAGE_SIZE = 10
 SHORT_LABEL_LENGTH = 28
 # Inline buttons get truncated on narrow phone screens, so the "Отложка" list
 # leads with date/time/author (the part moderators actually need to see at a
@@ -129,11 +135,104 @@ async def _open_post_card(message: Message, db, post: models.Post, keyboard: Inl
         await message.answer(format_post_text(ai_data), reply_markup=keyboard, parse_mode="HTML")
 
 
+async def _render_new_list(message: Message, db) -> None:
+    posts = (
+        db.query(models.Post)
+        .filter(models.Post.status == models.PostStatus.moderated.value)
+        .order_by(models.Post.id.desc())
+        .limit(NEW_POSTS_LIST_LIMIT)
+        .all()
+    )
+    if not posts:
+        await message.answer("Новых постов на модерации нет.")
+        return
+
+    items = [(post.id, f"#{post.id} — {_short_label(_post_title(post))}") for post in posts]
+    await message.answer(
+        f"🆕 Новые посты на модерации ({len(posts)}):",
+        reply_markup=post_list_keyboard(items, "new:open"),
+    )
+
+
+async def _render_scheduled_list(message: Message, db) -> None:
+    posts = (
+        db.query(models.Post)
+        .filter(models.Post.status == models.PostStatus.scheduled.value)
+        .order_by(models.Post.scheduled_at.asc())
+        .all()
+    )
+    if not posts:
+        await message.answer("Отложенных постов нет.")
+        return
+
+    items = []
+    for post in posts:
+        when = post.scheduled_at.astimezone(MODERATOR_TZ).strftime("%d.%m %H:%M") if post.scheduled_at else "?"
+        by = post.scheduled_by or "—"
+        title = _short_label(_post_title(post), SCHEDULED_LABEL_TITLE_LENGTH)
+        label = f"{when} МСК · @{by} · #{post.id} {title}"
+        items.append((post.id, label))
+
+    await message.answer(
+        f"🕒 Отложенные посты ({len(posts)}):",
+        reply_markup=post_list_keyboard(items, "sched:open"),
+    )
+
+
+def _all_list_content(db, page: int) -> tuple[str, InlineKeyboardMarkup, int] | None:
+    """Builds the text + keyboard for one page of the "Все посты" list.
+    Returns None if there are no posts on moderation at all. `page` is
+    clamped into the valid range (e.g. the moderator's stored page may now be
+    out of range if posts were moderated since) — the actually-rendered page
+    is returned alongside so callers can persist the corrected value."""
+    query = db.query(models.Post).filter(models.Post.status == models.PostStatus.moderated.value)
+    total = query.count()
+    if total == 0:
+        return None
+
+    total_pages = math.ceil(total / ALL_POSTS_PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    posts = (
+        query.order_by(models.Post.id.desc())
+        .offset(page * ALL_POSTS_PAGE_SIZE)
+        .limit(ALL_POSTS_PAGE_SIZE)
+        .all()
+    )
+    items = [(post.id, f"#{post.id} — {_short_label(_post_title(post))}") for post in posts]
+    text = f"📋 Все посты на модерации (стр. {page + 1}/{total_pages}, всего {total}):"
+    return text, all_posts_keyboard(items, page, total_pages), page
+
+
+async def _refresh_list_ctx(message: Message, db, list_ctx: dict | None) -> None:
+    """After a post leaves the list a moderator was browsing (published,
+    rejected, (re)scheduled, schedule cancelled, or bulk-rejected), re-sends
+    that same list as a fresh message so the moderator can keep going without
+    re-tapping the menu button for an up-to-date view. `list_ctx` is stashed
+    in FSM data (not state) whenever a list is rendered — see cmd_new_posts /
+    cmd_scheduled_posts / cmd_all_posts / handle_all_posts_page — and is a
+    no-op if it was never set (e.g. /reject_all used cold)."""
+    if not list_ctx:
+        return
+    kind = list_ctx.get("list")
+    if kind == "new":
+        await _render_new_list(message, db)
+    elif kind == "sched":
+        await _render_scheduled_list(message, db)
+    elif kind == "all":
+        content = _all_list_content(db, list_ctx.get("page", 0))
+        if content is None:
+            await message.answer("Постов на модерации больше нет.")
+        else:
+            text, keyboard, _page = content
+            await message.answer(text, reply_markup=keyboard)
+
+
 @router.message(Command("start"))
 async def cmd_start(message: Message) -> None:
     await message.answer(
         "Привет! Я бот-модератор новостного агрегатора.\n"
         f"Новые посты на модерации смотри по кнопке «{NEW_POSTS_BUTTON}», "
+        f"все посты на модерации целиком (с постраничным просмотром) — по кнопке «{ALL_POSTS_BUTTON}», "
         f"запланированные — по кнопке «{SCHEDULED_BUTTON}» внизу экрана.\n"
         "Используй /help чтобы узнать список команд.",
         reply_markup=main_menu_keyboard(),
@@ -148,7 +247,11 @@ async def cmd_help(message: Message) -> None:
         "/help — эта справка\n"
         "/status — текущее состояние системы\n\n"
         f"«{NEW_POSTS_BUTTON}» — последние {NEW_POSTS_LIST_LIMIT} постов, ожидающих модерации\n"
+        f"«{ALL_POSTS_BUTTON}» — все посты, ожидающие модерации, постранично, с кнопкой "
+        "«❌ Отклонить все» прямо в списке\n"
         f"«{SCHEDULED_BUTTON}» — посты, запланированные к публикации\n\n"
+        "После одобрения/отклонения/(пере)планирования поста бот сам присылает свежую версию "
+        "того списка, из которого этот пост открывали — заново открывать список вручную не нужно.\n\n"
         "Открыв пост из любого из этих списков, используй кнопки под сообщением:\n"
         "✏️ Доработать — выбрать «Текст» (новый текст для поля body) или «Фото/Видео» "
         "(добавить новые файлы или удалить текущие — например, если фото из Telegram-канала "
@@ -203,22 +306,8 @@ async def cmd_new_posts(message: Message, state: FSMContext) -> None:
             await message.answer("Вы не зарегистрированы как модератор/администратор.")
             return
 
-        posts = (
-            db.query(models.Post)
-            .filter(models.Post.status == models.PostStatus.moderated.value)
-            .order_by(models.Post.id.desc())
-            .limit(NEW_POSTS_LIST_LIMIT)
-            .all()
-        )
-        if not posts:
-            await message.answer("Новых постов на модерации нет.")
-            return
-
-        items = [(post.id, f"#{post.id} — {_short_label(_post_title(post))}") for post in posts]
-        await message.answer(
-            f"🆕 Новые посты на модерации ({len(posts)}):",
-            reply_markup=post_list_keyboard(items, "new:open"),
-        )
+        await _render_new_list(message, db)
+        await state.update_data(list_ctx={"list": "new"})
     finally:
         db.close()
 
@@ -233,33 +322,60 @@ async def cmd_scheduled_posts(message: Message, state: FSMContext) -> None:
             await message.answer("Вы не зарегистрированы как модератор/администратор.")
             return
 
-        posts = (
-            db.query(models.Post)
-            .filter(models.Post.status == models.PostStatus.scheduled.value)
-            .order_by(models.Post.scheduled_at.asc())
-            .all()
-        )
-        if not posts:
-            await message.answer("Отложенных постов нет.")
-            return
-
-        items = []
-        for post in posts:
-            when = post.scheduled_at.astimezone(MODERATOR_TZ).strftime("%d.%m %H:%M") if post.scheduled_at else "?"
-            by = post.scheduled_by or "—"
-            title = _short_label(_post_title(post), SCHEDULED_LABEL_TITLE_LENGTH)
-            label = f"{when} МСК · @{by} · #{post.id} {title}"
-            items.append((post.id, label))
-
-        await message.answer(
-            f"🕒 Отложенные посты ({len(posts)}):",
-            reply_markup=post_list_keyboard(items, "sched:open"),
-        )
+        await _render_scheduled_list(message, db)
+        await state.update_data(list_ctx={"list": "sched"})
     finally:
         db.close()
 
 
-@router.callback_query(F.data.startswith("new:open:"))
+@router.message(F.text == ALL_POSTS_BUTTON)
+async def cmd_all_posts(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    db = SessionLocal()
+    try:
+        admin = _get_admin(db, message.from_user.id)
+        if admin is None:
+            await message.answer("Вы не зарегистрированы как модератор/администратор.")
+            return
+
+        content = _all_list_content(db, 0)
+        if content is None:
+            await message.answer("Постов на модерации нет.")
+            return
+
+        text, keyboard, page = content
+        await message.answer(text, reply_markup=keyboard)
+        await state.update_data(list_ctx={"list": "all", "page": page})
+    finally:
+        db.close()
+
+
+@router.callback_query(F.data.startswith("all:page:"))
+async def handle_all_posts_page(callback: CallbackQuery, state: FSMContext) -> None:
+    page = int(callback.data.rsplit(":", 1)[1])
+    db = SessionLocal()
+    try:
+        admin = _get_admin(db, callback.from_user.id)
+        if admin is None:
+            await callback.answer("Вы не зарегистрированы как модератор/администратор.", show_alert=True)
+            return
+
+        content = _all_list_content(db, page)
+        if content is None:
+            await callback.message.edit_text("Постов на модерации больше нет.")
+            await state.update_data(list_ctx={"list": "all", "page": 0})
+            await callback.answer()
+            return
+
+        text, keyboard, actual_page = content
+        await callback.message.edit_text(text, reply_markup=keyboard)
+        await state.update_data(list_ctx={"list": "all", "page": actual_page})
+        await callback.answer()
+    finally:
+        db.close()
+
+
+@router.callback_query(F.data.startswith(("new:open:", "all:open:")))
 async def handle_open_new_post(callback: CallbackQuery) -> None:
     post_id = int(callback.data.rsplit(":", 1)[1])
     db = SessionLocal()
@@ -346,11 +462,25 @@ async def handle_scheduled_post_callback(callback: CallbackQuery, state: FSMCont
                 f"🚫 Публикация поста #{post.id} отменена, пост возвращён на модерацию "
                 f"(смотри его снова в «{NEW_POSTS_BUTTON}»)."
             )
+            data = await state.get_data()
+            await _refresh_list_ctx(callback.message, db, data.get("list_ctx"))
             await callback.answer()
         else:
             await callback.answer()
     finally:
         db.close()
+
+
+async def _ask_reject_all(message: Message, db) -> None:
+    count = db.query(models.Post).filter(models.Post.status == models.PostStatus.moderated.value).count()
+    if count == 0:
+        await message.answer("На модерации нет постов.")
+        return
+
+    await message.answer(
+        f"На модерации {count} пост(ов). Точно отклонить все разом?",
+        reply_markup=reject_all_confirm_keyboard(),
+    )
 
 
 @router.message(Command("reject_all"))
@@ -362,21 +492,13 @@ async def cmd_reject_all(message: Message) -> None:
             await message.answer("Недостаточно прав.")
             return
 
-        count = db.query(models.Post).filter(models.Post.status == models.PostStatus.moderated.value).count()
-        if count == 0:
-            await message.answer("На модерации нет постов.")
-            return
-
-        await message.answer(
-            f"На модерации {count} пост(ов). Точно отклонить все разом?",
-            reply_markup=reject_all_confirm_keyboard(),
-        )
+        await _ask_reject_all(message, db)
     finally:
         db.close()
 
 
 @router.callback_query(F.data.startswith("modall:"))
-async def handle_reject_all_callback(callback: CallbackQuery) -> None:
+async def handle_reject_all_callback(callback: CallbackQuery, state: FSMContext) -> None:
     action = callback.data.split(":", 1)[1]
     if action == "cancel":
         await callback.message.edit_text("Отменено.")
@@ -388,6 +510,14 @@ async def handle_reject_all_callback(callback: CallbackQuery) -> None:
         admin = _get_admin(db, callback.from_user.id)
         if admin is None or admin.role not in ("moderator", "admin"):
             await callback.answer("Недостаточно прав", show_alert=True)
+            return
+
+        if action == "ask":
+            # Triggered by the "❌ Отклонить все" button inside the "Все посты"
+            # list — same confirmation prompt as /reject_all, just from a
+            # different entry point.
+            await _ask_reject_all(callback.message, db)
+            await callback.answer()
             return
 
         posts = db.query(models.Post).filter(models.Post.status == models.PostStatus.moderated.value).all()
@@ -402,6 +532,8 @@ async def handle_reject_all_callback(callback: CallbackQuery) -> None:
             {"admin": admin.username, "count": count},
         )
         await callback.message.edit_text(f"❌ Отклонено постов: {count}.")
+        data = await state.get_data()
+        await _refresh_list_ctx(callback.message, db, data.get("list_ctx"))
         await callback.answer()
     finally:
         db.close()
@@ -443,6 +575,8 @@ async def handle_moderation_callback(callback: CallbackQuery, state: FSMContext)
                 db, "info", f"Post {post.id} approved by {admin.username}", "moderation",
                 {"post_id": post.id, "admin": admin.username},
             )
+            data = await state.get_data()
+            await _refresh_list_ctx(callback.message, db, data.get("list_ctx"))
             await callback.answer()
 
         elif action == "schedule":
@@ -465,6 +599,8 @@ async def handle_moderation_callback(callback: CallbackQuery, state: FSMContext)
                 db, "info", f"Post {post.id} rejected by {admin.username}", "moderation",
                 {"post_id": post.id, "admin": admin.username},
             )
+            data = await state.get_data()
+            await _refresh_list_ctx(callback.message, db, data.get("list_ctx"))
             await callback.answer()
 
         elif action == "edit":
@@ -621,6 +757,7 @@ async def handle_schedule_time(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     post_id = data.get("scheduling_post_id")
     rescheduling = data.get("rescheduling", False)
+    list_ctx = data.get("list_ctx")
 
     try:
         scheduled_at_msk = datetime.strptime((message.text or "").strip(), SCHEDULE_TIME_FORMAT).replace(
@@ -670,5 +807,6 @@ async def handle_schedule_time(message: Message, state: FSMContext) -> None:
             f"🕒 Пост #{post.id} {verb} на {scheduled_at_msk.strftime(SCHEDULE_TIME_FORMAT)} МСК "
             f"({scheduled_at.strftime(SCHEDULE_TIME_FORMAT)} UTC — так это время будет выглядеть в веб-панели)."
         )
+        await _refresh_list_ctx(message, db, list_ctx)
     finally:
         db.close()
