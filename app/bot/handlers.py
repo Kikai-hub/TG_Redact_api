@@ -114,9 +114,10 @@ def _persist_resolved_media(db, post: models.Post, resolved: list[dict | None]) 
 
 
 async def _open_post_card(message: Message, db, post: models.Post, keyboard: InlineKeyboardMarkup | None) -> None:
-    """Sends the post's full text + media as a fresh message — reused by the
-    "🆕 Новые"/"🕒 Отложка" list callbacks and by the edit flow. keyboard=None
-    renders a read-only preview (no actions apply for that post's status)."""
+    """Sends the post's full text + media as a fresh message — reused directly
+    by cmd_new_posts (one card per post, sent right away) and by the
+    "🕒 Отложка" list callback, plus the edit flow. keyboard=None renders a
+    read-only preview (no actions apply for that post's status)."""
     token = settings_store.get_secret_setting(db, "telegram_bot_token")
     ai_data = post.ai_processed_text or {}
     if token:
@@ -133,25 +134,6 @@ async def _open_post_card(message: Message, db, post: models.Post, keyboard: Inl
             )
     else:
         await message.answer(format_post_text(ai_data), reply_markup=keyboard, parse_mode="HTML")
-
-
-async def _render_new_list(message: Message, db) -> None:
-    posts = (
-        db.query(models.Post)
-        .filter(models.Post.status == models.PostStatus.moderated.value)
-        .order_by(models.Post.id.desc())
-        .limit(NEW_POSTS_LIST_LIMIT)
-        .all()
-    )
-    if not posts:
-        await message.answer("Новых постов на модерации нет.")
-        return
-
-    items = [(post.id, f"#{post.id} — {_short_label(_post_title(post))}") for post in posts]
-    await message.answer(
-        f"🆕 Новые посты на модерации ({len(posts)}):",
-        reply_markup=post_list_keyboard(items, "new:open"),
-    )
 
 
 async def _render_scheduled_list(message: Message, db) -> None:
@@ -208,15 +190,14 @@ async def _refresh_list_ctx(message: Message, db, list_ctx: dict | None) -> None
     rejected, (re)scheduled, schedule cancelled, or bulk-rejected), re-sends
     that same list as a fresh message so the moderator can keep going without
     re-tapping the menu button for an up-to-date view. `list_ctx` is stashed
-    in FSM data (not state) whenever a list is rendered — see cmd_new_posts /
+    in FSM data (not state) whenever a list is rendered — see
     cmd_scheduled_posts / cmd_all_posts / handle_all_posts_page — and is a
-    no-op if it was never set (e.g. /reject_all used cold)."""
+    no-op if it was never set (e.g. /reject_all used cold, or the post was
+    opened straight from "🆕 Новые", which has no list to go back to)."""
     if not list_ctx:
         return
     kind = list_ctx.get("list")
-    if kind == "new":
-        await _render_new_list(message, db)
-    elif kind == "sched":
+    if kind == "sched":
         await _render_scheduled_list(message, db)
     elif kind == "all":
         content = _all_list_content(db, list_ctx.get("page", 0))
@@ -246,13 +227,15 @@ async def cmd_help(message: Message) -> None:
         "/start — приветствие\n"
         "/help — эта справка\n"
         "/status — текущее состояние системы\n\n"
-        f"«{NEW_POSTS_BUTTON}» — последние {NEW_POSTS_LIST_LIMIT} постов, ожидающих модерации\n"
-        f"«{ALL_POSTS_BUTTON}» — все посты, ожидающие модерации, постранично, с кнопкой "
+        f"«{NEW_POSTS_BUTTON}» — последние {NEW_POSTS_LIST_LIMIT} постов, ожидающих модерации, "
+        "каждый сразу целиком со своими кнопками действий (без промежуточного списка)\n"
+        f"«{ALL_POSTS_BUTTON}» — все посты, ожидающие модерации, постранично (список кнопок), с кнопкой "
         "«❌ Отклонить все» прямо в списке\n"
-        f"«{SCHEDULED_BUTTON}» — посты, запланированные к публикации\n\n"
-        "После одобрения/отклонения/(пере)планирования поста бот сам присылает свежую версию "
-        "того списка, из которого этот пост открывали — заново открывать список вручную не нужно.\n\n"
-        "Открыв пост из любого из этих списков, используй кнопки под сообщением:\n"
+        f"«{SCHEDULED_BUTTON}» — посты, запланированные к публикации (тоже список кнопок)\n\n"
+        "После одобрения/отклонения/(пере)планирования поста, открытого из «"
+        f"{ALL_POSTS_BUTTON}» или «{SCHEDULED_BUTTON}», бот сам присылает свежую версию того списка — "
+        "заново открывать его вручную не нужно.\n\n"
+        "Используй кнопки под сообщением с постом:\n"
         "✏️ Доработать — выбрать «Текст» (новый текст для поля body) или «Фото/Видео» "
         "(добавить новые файлы или удалить текущие — например, если фото из Telegram-канала "
         "не загрузилось)\n"
@@ -306,8 +289,22 @@ async def cmd_new_posts(message: Message, state: FSMContext) -> None:
             await message.answer("Вы не зарегистрированы как модератор/администратор.")
             return
 
-        await _render_new_list(message, db)
-        await state.update_data(list_ctx={"list": "new"})
+        posts = (
+            db.query(models.Post)
+            .filter(models.Post.status == models.PostStatus.moderated.value)
+            .order_by(models.Post.id.desc())
+            .limit(NEW_POSTS_LIST_LIMIT)
+            .all()
+        )
+        if not posts:
+            await message.answer("Новых постов на модерации нет.")
+            return
+
+        # Full cards, not a list of buttons to tap through — each post is sent
+        # right away with its own action keyboard attached.
+        await message.answer(f"🆕 Новые посты на модерации ({len(posts)}):")
+        for post in posts:
+            await _open_post_card(message, db, post, moderation_keyboard(post.id))
     finally:
         db.close()
 
@@ -375,8 +372,8 @@ async def handle_all_posts_page(callback: CallbackQuery, state: FSMContext) -> N
         db.close()
 
 
-@router.callback_query(F.data.startswith(("new:open:", "all:open:")))
-async def handle_open_new_post(callback: CallbackQuery) -> None:
+@router.callback_query(F.data.startswith("all:open:"))
+async def handle_open_all_post(callback: CallbackQuery) -> None:
     post_id = int(callback.data.rsplit(":", 1)[1])
     db = SessionLocal()
     try:

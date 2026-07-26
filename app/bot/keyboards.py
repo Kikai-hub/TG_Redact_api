@@ -151,7 +151,7 @@ def main_menu_keyboard() -> ReplyKeyboardMarkup:
 
 def post_list_keyboard(items: list[tuple[int, str]], callback_prefix: str) -> InlineKeyboardMarkup:
     """items: (post_id, label) pairs, one button per row. callback_data becomes
-    '<callback_prefix>:<post_id>', e.g. callback_prefix="new:open" -> "new:open:123"."""
+    '<callback_prefix>:<post_id>', e.g. callback_prefix="sched:open" -> "sched:open:123"."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text=label, callback_data=f"{callback_prefix}:{post_id}")]
@@ -160,8 +160,8 @@ def post_list_keyboard(items: list[tuple[int, str]], callback_prefix: str) -> In
     )
 
 
-# callback_data format: "all:open:<post_id>" (item rows, handled by the same
-# handler as "new:open:<post_id>") and "all:page:<page>" (pagination nav).
+# callback_data format: "all:open:<post_id>" (item rows) and "all:page:<page>"
+# (pagination nav).
 ALL_POSTS_CALLBACK_PREFIX = "all"
 
 
