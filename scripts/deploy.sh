@@ -9,9 +9,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-if [ -n "$(git status --porcelain)" ]; then
+# core.fileMode=false: a manual `chmod +x` on the server is not a real local
+# change and must not block updates.
+if [ -n "$(git -c core.fileMode=false status --porcelain)" ]; then
     echo "⚠ В рабочей директории есть незакоммиченные изменения — прерываю, чтобы ничего не потерять."
-    git status --short
+    git -c core.fileMode=false status --short
     exit 1
 fi
 
@@ -29,7 +31,7 @@ fi
 
 PREV_COMMIT=$(git rev-parse --short HEAD)
 echo "==> Есть обновления, подтягиваю (fast-forward)..."
-git merge --ff-only '@{u}'
+git -c core.fileMode=false merge --ff-only '@{u}'
 
 if [ -f .env.example ] && [ -f .env ]; then
     MISSING=$(comm -23 <(grep -oE '^[A-Z_]+' .env.example | sort -u) <(grep -oE '^[A-Z_]+' .env | sort -u) || true)

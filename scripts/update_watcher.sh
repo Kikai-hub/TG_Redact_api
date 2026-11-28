@@ -9,13 +9,13 @@
 # One-time setup — pick one:
 #
 #   cron (crontab -e):
-#     * * * * * cd /path/to/repo && ./scripts/update_watcher.sh >> update_watcher.log 2>&1
+#     * * * * * cd /path/to/repo && bash scripts/update_watcher.sh >> update_watcher.log 2>&1
 #
 #   systemd timer (/etc/systemd/system/newsbot-update.service):
 #     [Service]
 #     Type=oneshot
 #     WorkingDirectory=/path/to/repo
-#     ExecStart=/path/to/repo/scripts/update_watcher.sh
+#     ExecStart=/bin/bash /path/to/repo/scripts/update_watcher.sh
 #   (/etc/systemd/system/newsbot-update.timer):
 #     [Timer]
 #     OnBootSec=1min
@@ -24,7 +24,8 @@
 #     WantedBy=timers.target
 #   Then: systemctl enable --now newsbot-update.timer
 #
-# Usage (on the server, from the repo root): ./scripts/update_watcher.sh
+# Usage (on the server, from the repo root): bash scripts/update_watcher.sh
+# (called via `bash` so it works even if the file lost its executable bit)
 set -uo pipefail
 
 cd "$(dirname "$0")/.."
@@ -49,7 +50,7 @@ fi
 
 echo "==> [$(date -u +%FT%TZ)] Обновление запрошено в $REQUESTED_AT, запускаю deploy.sh"
 
-if ./scripts/deploy.sh; then
+if bash ./scripts/deploy.sh; then
     echo "==> [$(date -u +%FT%TZ)] Обновление завершено успешно"
 else
     echo "==> [$(date -u +%FT%TZ)] deploy.sh завершился с ошибкой — флаг всё равно снимаю, чтобы не зациклиться; смотри вывод выше"
