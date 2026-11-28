@@ -14,6 +14,7 @@ celery_app = Celery(
         "app.tasks.ai_processing",
         "app.tasks.publishing",
         "app.tasks.cleanup",
+        "app.tasks.auto_publish",
     ],
 )
 
@@ -37,6 +38,10 @@ celery_app.conf.beat_schedule = {
     },
     "tick-publish-due-scheduled-posts": {
         "task": "app.tasks.publishing.publish_due_scheduled_posts",
+        "schedule": crontab(minute="*"),
+    },
+    "tick-auto-publish-next-post": {
+        "task": "app.tasks.auto_publish.auto_publish_next_post",
         "schedule": crontab(minute="*"),
     },
     "tick-purge-old-rejected-posts": {

@@ -1,6 +1,7 @@
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import PlainTextResponse, RedirectResponse
@@ -379,6 +380,20 @@ def admins_delete(admin_id: int, request: Request, db: Session = Depends(get_db)
 
 # ------------------------------------------------------------ settings ----
 
+def _settings_error(request: Request, admin, db: Session, message: str):
+    return templates.TemplateResponse(
+        request,
+        "settings.html",
+        {
+            "admin": admin,
+            "values": settings_store.get_all_settings(db),
+            "secrets": _secrets_status(db),
+            "test_result": None,
+            "error": message,
+        },
+    )
+
+
 def _secrets_status(db: Session) -> dict:
     return {key: settings_store.is_secret_configured(db, key) for key in settings_store.SECRET_KEYS}
 
@@ -416,11 +431,22 @@ def settings_save(
     dedup_window_days: int = Form(...),
     max_posts_per_cycle: int = Form(...),
     moderation_timeout_hours: int = Form(...),
+    auto_publish_enabled: bool = Form(False),
+    auto_publish_min_minutes: int = Form(25),
+    auto_publish_max_minutes: int = Form(40),
+    auto_publish_timezone: str = Form("Europe/Moscow"),
+    auto_publish_start_hour: int = Form(8),
+    auto_publish_end_hour: int = Form(23),
     db: Session = Depends(get_db),
 ):
     admin, redirect = _require_role(request, db, "admin")
     if redirect:
         return redirect
+    auto_publish_timezone = auto_publish_timezone.strip() or "UTC"
+    try:
+        ZoneInfo(auto_publish_timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        return _settings_error(request, admin, db, f"Неизвестный часовой пояс: {auto_publish_timezone}")
     try:
         example_format_dict = json.loads(ai_example_format)
     except json.JSONDecodeError as exc:
@@ -449,6 +475,13 @@ def settings_save(
     settings_store.set_setting(db, "dedup_window_days", dedup_window_days)
     settings_store.set_setting(db, "max_posts_per_cycle", max_posts_per_cycle)
     settings_store.set_setting(db, "moderation_timeout_hours", moderation_timeout_hours)
+    settings_store.set_setting(db, "auto_publish_enabled", auto_publish_enabled)
+    auto_publish_min_minutes = max(auto_publish_min_minutes, 1)
+    settings_store.set_setting(db, "auto_publish_min_minutes", auto_publish_min_minutes)
+    settings_store.set_setting(db, "auto_publish_max_minutes", max(auto_publish_max_minutes, auto_publish_min_minutes))
+    settings_store.set_setting(db, "auto_publish_timezone", auto_publish_timezone)
+    settings_store.set_setting(db, "auto_publish_start_hour", min(max(auto_publish_start_hour, 0), 23))
+    settings_store.set_setting(db, "auto_publish_end_hour", min(max(auto_publish_end_hour, 0), 24))
 
     # Secret fields: blank submission = leave unchanged; the "clear" checkbox
     # is the only way to wipe a stored secret. The actual/masked value is

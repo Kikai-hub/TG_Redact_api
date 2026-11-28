@@ -117,6 +117,40 @@
     </div>
   </div>
 
+  <div class="card mb-3">
+    <div class="card-header">Автомодерация</div>
+    <div class="card-body row g-3">
+      <div class="col-12">
+        <div class="form-check">
+          <input class="form-check-input" type="checkbox" name="auto_publish_enabled" value="true" id="auto_publish_enabled" {% if values.auto_publish_enabled %}checked{% endif %}>
+          <label class="form-check-label" for="auto_publish_enabled">Публиковать посты автоматически, без модератора</label>
+        </div>
+        <small class="text-muted">Бот берёт самый старый неопубликованный пост текущего дня; посты прошлых дней не публикуются.</small>
+      </div>
+      <div class="col-md-4">
+        <label class="form-label">Пауза между постами: от (мин)</label>
+        <input class="form-control" type="number" min="1" name="auto_publish_min_minutes" value="{{ values.auto_publish_min_minutes }}">
+      </div>
+      <div class="col-md-4">
+        <label class="form-label">до (мин)</label>
+        <input class="form-control" type="number" min="1" name="auto_publish_max_minutes" value="{{ values.auto_publish_max_minutes }}">
+      </div>
+      <div class="col-md-4">
+        <label class="form-label">Часовой пояс (начало нового дня)</label>
+        <input class="form-control" name="auto_publish_timezone" value="{{ values.auto_publish_timezone }}">
+      </div>
+      <div class="col-md-4">
+        <label class="form-label">Публиковать с (час, 0-23)</label>
+        <input class="form-control" type="number" min="0" max="23" name="auto_publish_start_hour" value="{{ values.auto_publish_start_hour }}">
+      </div>
+      <div class="col-md-4">
+        <label class="form-label">до (час, 1-24)</label>
+        <input class="form-control" type="number" min="0" max="24" name="auto_publish_end_hour" value="{{ values.auto_publish_end_hour }}">
+        <small class="text-muted d-block mt-1">Ночью (вне этого окна) посты не выходят, а ждут утра.</small>
+      </div>
+    </div>
+  </div>
+
   <button class="btn btn-primary" type="submit">Сохранить</button>
 </form>
 

@@ -41,6 +41,18 @@ DEFAULTS: dict[str, object] = {
     # auto-rejected by app.tasks.cleanup.auto_reject_stale_moderated_posts —
     # 0 disables the check.
     "moderation_timeout_hours": 24,
+    # Automatic moderation (app/tasks/auto_publish.py): publish the oldest
+    # moderated post of the current day every min..max minutes, no human needed.
+    "auto_publish_enabled": False,
+    "auto_publish_min_minutes": 25,
+    "auto_publish_max_minutes": 40,
+    # Publishing window (local hour in auto_publish_timezone): posts go out only
+    # from start (inclusive) to end (exclusive), i.e. 08:00-23:00, never at night.
+    "auto_publish_start_hour": 8,
+    "auto_publish_end_hour": 23,
+    "auto_publish_timezone": "Europe/Moscow",  # defines where "a new day" starts
+    "auto_publish_next_at": None,  # internal state: ISO time of the next allowed publish
+    "auto_publish_last_post_id": None,  # internal state
     "update_requested": None,
 }
 # ai_provider / ai_api_base are seeded from the AI_PROVIDER / AI_API_BASE env
